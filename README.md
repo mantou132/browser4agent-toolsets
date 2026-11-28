@@ -23,6 +23,7 @@ Every toolset here is reviewed in a public pull request before it reaches the ma
 | [GitHub Tools](toolsets/github.js) | `get_issue`, `get_pull_request`, `list_issues`, `get_workflow_run`, `get_commit`, `read_file`, `draft_comment` | github.com |
 | [Upwork Tools](toolsets/upwork.js) | `get_job`, `draft_proposal` | upwork.com |
 | [Bilibili Tools](toolsets/bilibili.js) | `get_upload_form`, `draft_upload` | member.bilibili.com |
+| [Zhihu Tools](toolsets/zhihu.js) | `search_zhihu`, `get_question`, `get_article`, `draft_answer`, `draft_comment` | zhihu.com, zhuanlan.zhihu.com |
 
 ## Use
 
