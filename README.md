@@ -14,6 +14,7 @@ Every toolset here is reviewed in a public pull request before it reaches the ma
 | [YouTube Tools](toolsets/youtube.js) | `get_transcript`, `draft_upload_details` | youtube.com, studio.youtube.com |
 | [Google Docs Tools](toolsets/google-docs.js) | `get_doc_markdown` | docs.google.com/document |
 | [Google Sheets Tools](toolsets/google-sheets.js) | `read_sheet` | docs.google.com/spreadsheets |
+| [Google Flow Tools](toolsets/google-flow.js) | `get_project_state`, `configure_generation`, `draft_prompt`, `get_media_urls` | flow.google.com |
 | [LinkedIn Tools](toolsets/linkedin.js) | `list_people_results`, `get_profile`, `draft_invitation` | linkedin.com |
 | [Wellfound Tools](toolsets/wellfound.js) | `list_jobs`, `get_job`, `list_applications`, `draft_application` | wellfound.com |
 | [V2EX Tools](toolsets/v2ex.js) | `list_topics`, `get_topic`, `list_notifications`, `draft_reply`, `draft_topic` | v2ex.com |
