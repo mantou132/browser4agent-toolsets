@@ -24,6 +24,7 @@ Every toolset here is reviewed in a public pull request before it reaches the ma
 | [Upwork Tools](toolsets/upwork.js) | `get_job`, `draft_proposal` | upwork.com |
 | [Bilibili Tools](toolsets/bilibili.js) | `get_upload_form`, `draft_upload` | member.bilibili.com |
 | [Zhihu Tools](toolsets/zhihu.js) | `search_zhihu`, `get_question`, `get_article`, `draft_answer`, `draft_comment` | zhihu.com, zhuanlan.zhihu.com |
+| [QQ Mail Tools](toolsets/qqmail.js) | `list_emails`, `search_emails`, `get_email`, `draft_email` | wx.mail.qq.com |
 
 ## Use
 
