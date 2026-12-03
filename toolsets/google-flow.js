@@ -78,16 +78,17 @@ export function get_project_state() {
 }
 
 /**
- * Switch Google Flow to direct generation mode (off Flow Agent) and configure Video/Image mode, model, aspect ratio, output count, and resolution.
+ * Switch Google Flow to direct generation mode (off Flow Agent) and configure Video/Image mode, Frames/Ingredients sub-mode, model, aspect ratio, output count, and resolution.
  * @pattern https://flow.google.com/project/*
- * @param {{ mode?: string, model?: string, aspectRatio?: string, count?: number, resolution?: string }} options
+ * @param {{ mode?: string, subMode?: string, model?: string, aspectRatio?: string, count?: number, resolution?: string }} options
  * @param {string} [options.mode] - Generation media type ("Video" or "Image")
+ * @param {string} [options.subMode] - Video sub-mode ("Frames" for Start/End frame chaining or "Ingredients" for character/object reference locking)
  * @param {string} [options.model] - Model name substring, e.g. "Veo 3.1 - Fast", "Veo 3.1 - Quality", "Omni 1.2 Flash"
  * @param {string} [options.aspectRatio] - Output aspect ratio ("16:9", "9:16", "4:3", "1:1", or "3:4")
  * @param {number} [options.count] - Number of outputs per run (1, 2, 3, or 4; use 1 to minimize credit usage)
  * @param {string} [options.resolution] - Output resolution when supported by the selected model ("360p" or "720p")
  */
-export async function configure_generation({ mode, model, aspectRatio, count, resolution } = {}) {
+export async function configure_generation({ mode, subMode, model, aspectRatio, count, resolution } = {}) {
   await ensureDirectMode();
 
   const settingsBtn = document.querySelector('button[aria-label="Settings trigger"]');
@@ -96,7 +97,7 @@ export async function configure_generation({ mode, model, aspectRatio, count, re
   }
 
   settingsBtn.click();
-  await sleep(400);
+  await sleep(500);
 
   const getOverlay = () => document.querySelector('.cdk-overlay-container');
   const clickOption = async (predicate) => {
@@ -113,6 +114,9 @@ export async function configure_generation({ mode, model, aspectRatio, count, re
 
   if (mode) {
     await clickOption((el) => cleanText(el).includes(mode));
+  }
+  if (subMode) {
+    await clickOption((el) => cleanText(el).includes(subMode));
   }
   if (model) {
     const opened = await clickOption(
@@ -186,6 +190,102 @@ export async function draft_prompt({ prompt }) {
     readyToGenerate: !disabled,
     note: 'Prompt drafted. Review the settings and click Start generation to spend credits.',
   };
+}
+
+/**
+ * Upload a reference image (Base64) into the current Google Flow project via drag-and-drop so it can be attached to Start/End Frames or Ingredients.
+ * @pattern https://flow.google.com/project/*
+ * @param {{ base64: string, filename: string, mimeType?: string }} options
+ * @param {string} options.base64 - Base64-encoded image bytes (without data URL prefix)
+ * @param {string} options.filename - Filename including extension (e.g. "start_frame.jpg")
+ * @param {string} [options.mimeType="image/jpeg"] - MIME type of the image
+ */
+export async function upload_reference_image({ base64, filename, mimeType = 'image/jpeg' }) {
+  if (!base64 || !filename) {
+    throw new Error('Both base64 and filename are required.');
+  }
+  const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+  const file = new File([bytes], filename, { type: mimeType });
+  const dt = new DataTransfer();
+  dt.items.add(file);
+  const target = document.querySelector('mat-sidenav-content') || document.body;
+  target.dispatchEvent(new DragEvent('dragenter', { bubbles: true, cancelable: true, dataTransfer: dt }));
+  target.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt }));
+  target.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+  await sleep(2200);
+  return { uploaded: true, filename, bytes: bytes.length };
+}
+
+/**
+ * Attach an uploaded image in Google Flow to the Start Frame, End Frame, or Ingredients slot and verify the thumbnail appears in the prompt box.
+ * @pattern https://flow.google.com/project/*
+ * @param {{ filename: string, slot?: string, clearExisting?: boolean }} options
+ * @param {string} options.filename - Exact filename already uploaded to the project (e.g. "start_frame.jpg")
+ * @param {string} [options.slot="Start"] - Target slot: "Start", "End", or "Ingredient"
+ * @param {boolean} [options.clearExisting=false] - Remove existing attached thumbnails before attaching
+ */
+export async function attach_reference({ filename, slot = 'Start', clearExisting = false }) {
+  if (!filename) throw new Error('filename is required.');
+  await ensureDirectMode();
+
+  const box = document.querySelector('flow-base-prompt-box, [class*=prompt-box]');
+  if (!box) throw new Error('Prompt box not found. Open a Google Flow project media view first.');
+
+  if (clearExisting) {
+    for (let k = 0; k < 4; k++) {
+      const cancelBtn = [...box.querySelectorAll('button')].find((b) => cleanText(b) === 'cancel');
+      if (!cancelBtn) break;
+      cancelBtn.click();
+      await sleep(250);
+    }
+  }
+
+  const beforeThumbs = box.querySelectorAll('img').length;
+  const triggerBtn =
+    slot === 'Ingredient'
+      ? box.querySelector('button[aria-label="Add ingredients to the prompt box"]')
+      : [...box.querySelectorAll('button')].find((b) => cleanText(b) === slot);
+  if (!triggerBtn) {
+    throw new Error(`Slot button "${slot}" not found. Switch Video subMode to Frames or Ingredients first.`);
+  }
+
+  triggerBtn.click();
+  await sleep(700);
+
+  let sp = null;
+  for (let attempt = 0; attempt < 15; attempt++) {
+    const ov = document.querySelector('.cdk-overlay-container');
+    const txt = cleanText(ov);
+    sp = [...(ov?.querySelectorAll('span') || [])].find((e) => e.textContent.trim() === filename);
+    if (sp && !txt.includes('Uploading')) break;
+    await sleep(1000);
+  }
+  if (!sp) {
+    document.querySelector('.cdk-overlay-backdrop')?.click();
+    throw new Error(`Image "${filename}" not found in Flow picker.`);
+  }
+
+  const row =
+    sp.closest('button, [role=option], [role=listitem], .asset-row, .mat-mdc-list-item') ||
+    sp.parentElement?.parentElement;
+  row?.click();
+  await sleep(400);
+
+  const addBtn = [...(document.querySelector('.cdk-overlay-container')?.querySelectorAll('button') || [])].find((b) =>
+    cleanText(b).includes('Add to prompt'),
+  );
+  if (addBtn && !addBtn.disabled) addBtn.click();
+
+  for (let k = 0; k < 16; k++) {
+    if (box.querySelectorAll('img').length > beforeThumbs) break;
+    await sleep(250);
+  }
+
+  const thumbnails = box.querySelectorAll('img').length;
+  if (thumbnails <= beforeThumbs) {
+    throw new Error(`Attached "${filename}" but thumbnail count stayed at ${thumbnails}.`);
+  }
+  return { attached: true, filename, slot, thumbnails };
 }
 
 /**
