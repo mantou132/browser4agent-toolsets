@@ -56,3 +56,17 @@ Do **not** delegate when the task strictly depends on unpushed local workspace f
 5. **Deliver cleanly**:
    - **Code/PR tasks**: Report the summary, test results, PR/branch link, and Gemini `url`. Skip local re-testing unless local-only verification is needed.
    - **Media tasks**: Download generated `response.media` files into the target local path, confirm saved paths, and include the Gemini `url`.
+
+## Self-Improvement (Known Toolset Gaps)
+
+`toolsets/gemini-task.js` in `mantou132/browser4agent-toolsets` currently lacks verified live-DOM support for three capabilities:
+
+1. **Auto-approving `waiting` permission prompts** (clicking the Allow/Approve button inside/near `spark-waiting-for-user-banner`, e.g., via an `approve_waiting` tool or `autoApprove` option in `read_task`).
+2. **Uploading local files** into Gemini's prompt composer (discovering the real `input[type="file"]` / upload trigger or using CDP `DOM.setFileInputFiles`).
+3. **Downloading artifact chips & full-resolution originals** (extracting/triggering download buttons for non-media VM output files such as zips/code bundles, and clicking the full-res image download action when `<img>` `src` is a preview).
+
+When you hit any of these gaps during a real Gemini Task session (or if any existing selector breaks due to a Gemini UI update):
+
+1. Unblock the user's current task first using `read_tab` / `execute_script` on the live Gemini tab.
+2. While the live DOM is in front of you, record the exact working selectors/actions and patch `toolsets/gemini-task.js` (plus update `skills/gemini-task/SKILL.md` to remove the resolved gap) in `mantou132/browser4agent-toolsets`.
+3. Validate with `node scripts/publish.mjs` and `node scripts/validate-skills.mjs`, then open a new PR with the fix so future sessions work out of the box.
