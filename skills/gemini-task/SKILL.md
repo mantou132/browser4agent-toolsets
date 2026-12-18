@@ -1,11 +1,11 @@
 ---
 name: gemini-task
 description: >-
-  Delegate self-contained coding, scripting, git/GitHub repo work, and research tasks
-  to Gemini Task (Google's cloud VM agent with shell and git) via Browser for AI Agent.
-  Use when a task can be completed purely through writing code, running scripts, or
-  working on remote repositories without needing unpushed local files or local-only services,
-  or when the user asks to offload work to Gemini Task to save local agent tokens.
+  Delegate self-contained coding/PR tasks and batch image or video asset generation
+  to Gemini Task (Google's cloud VM agent with shell, git, and built-in Nano Banana / Veo
+  media generation) via Browser for AI Agent. Use to save local agent tokens on repo work,
+  avoid redundant local test runs when Gemini already verified tests in the cloud, or batch-generate
+  image/video assets to replace paid image-generation quota.
 metadata:
   toolsets: Gemini Task Tools
 ---
@@ -14,35 +14,45 @@ metadata:
 
 ## When to Delegate
 
-Use Gemini Task when the job is self-contained and executable in a cloud VM with shell, Python/Node, and git:
+Use Gemini Task when the job can run in Gemini's cloud VM or built-in media tools so the local agent stays lean and saves tokens/quota:
 
-- Writing code, implementing features, fixing bugs, refactoring, or adding tests on a remote GitHub repository (including opening PRs if Gemini has access).
-- Writing and running scripts for data processing, conversions, analysis, prototyping, or generating standalone files/reports.
-- Long-running research + scripting tasks you want to offload to save local agent tokens.
+1. **Code changes, tests & GitHub PRs**:
+   - Implementing features, fixing bugs, refactoring, or adding tests on a remote GitHub repository.
+   - Ask Gemini to run tests/lint/build inside its cloud VM and open a PR directly.
+   - **Avoid duplicate local test runs**: If Gemini's cloud VM already ran and passed the full test suite (and CI is green), do **not** pull the branch locally just to re-run the same tests. Only `git fetch` / `gh pr checkout` locally when verification requires local-only services, GUI/device behavior, or the user explicitly asks to test locally.
+2. **Batch image & video asset generation (replaces `genimg` quota)**:
+   - Generating game sprites, UI icons, illustrations, marketing images, or short videos via Gemini's built-in image (Nano Banana) and video generation.
+   - Prefer batching multiple related assets in a single Gemini Task run with explicit specs (count, aspect ratio, style, transparent/solid background, naming). When useful, ask Gemini to post-process in its VM (resize, crop, convert format, pack, or commit to a repo branch).
+   - After completion, download the returned `response.media` URLs to the local project directory (using browser cookies via `get_cookies` if authenticated download is required).
+3. **Research & standalone scripting**:
+   - Long-running research, data processing, conversions, or report generation that does not depend on unpushed local files or local-only secrets/services.
 
-Do **not** delegate when the task depends on unpushed local workspace files, local `.env`/secrets, localhost/intranet services, or local-only toolchains/hardware — handle those locally instead.
+Do **not** delegate when the task strictly depends on unpushed local workspace files, local `.env`/secrets, localhost/intranet services, or local-only toolchains/hardware.
 
 ## Prerequisites
 
 1. Ensure a `https://gemini.google.com/*` tab is open (English UI is required for the page tool selectors).
-2. Verify `Gemini Task Tools` is available on that tab by calling `read_tab` with `tools_only: true`.
-3. If the tools are missing, subscribe to the matching toolset once:
+2. Check that `Gemini Task Tools` is available on that tab via `read_tab` with `tools_only: true`.
+3. If missing, subscribe once and re-check `read_tab` (`tools_only: true`):
 
    ```bash
    browser4agent --subscribe-toolset "Gemini Task Tools"
    ```
 
-   Then re-run `read_tab` (`tools_only: true`) to confirm the `toolsetId`.
+## Standard Workflow (Single-Call Wait, Low Token Usage)
 
-## Standard Workflow (Token-Saving)
-
-1. **Write a self-contained brief** — Because Gemini Task runs in an isolated cloud VM, include all required context in the prompt: target repo URL/branch, exact requirements, constraints, verification commands, and expected output. Never reference local-only file paths.
-2. **Start the task** — Call `start_task` with `{ prompt }` (pass `model` only if the user explicitly requested one). Record the returned `conversationId` and `url`.
-3. **Wait without burning LLM turns** — **Never** poll `read_task` repeatedly in an LLM tool-call loop (each turn re-sends full context) and keep any `waitMs` **<= 20000** (the extension RPC timeout is 30s). Choose one of two modes:
-   - **Fire-and-forget (preferred for long tasks or when the user does not need the result immediately)**: Reply immediately with the Gemini conversation `url` so the local session stays unblocked. When the user asks to check back, call `read_task` once with `{ includeThinking: false }`.
-   - **Wait in a single shell command (when the local agent needs the result right away)**: Run one shell loop calling `browser4agent --tool execute_tab_tool` with `read_task` (`includeThinking: false`, `waitMs: 15000`), staying silent while `status` is `running` or `loading` and printing **only** the final JSON once `status` becomes `complete` or `waiting`. This keeps local LLM usage to 2 turns total (start + final result).
-4. **Handle status & follow-ups** —
-   - `waiting`: Gemini is paused for user input/approval. Read the latest `response.text`, answer via `send_message` if already decided by the user, or relay the question to the user.
-   - `complete`: Read the latest turn's `response.text` (default `includeThinking: false`; only enable `includeThinking: true` or `fromTurn: 0` when debugging).
-   - For revisions, call `send_message` after `complete`, then wait with the same single-command or fire-and-forget pattern.
-5. **Report back** — Deliver the final result along with the Gemini conversation `url` and any generated PR/branch links so the user can inspect or pull changes locally.
+1. **Write a self-contained brief** — Include all required context in one prompt:
+   - For repo work: repo URL, target branch, exact requirements, constraints, verification commands to run in the cloud VM, and whether to open a PR.
+   - For media assets: exact asset list, count, style, dimensions/aspect ratio, and any post-processing steps.
+   - Never reference unpushed local-only file paths.
+2. **Start the task** — Call `start_task` with `{ prompt }` (pass `model` only if explicitly requested). Record `conversationId` and `url`.
+3. **Wait in a single tool call (`keepAlive`-enabled)** — **Never** poll `read_task` in repeated LLM turns:
+   - **Wait for result directly (default)**: Call `read_task` **once** with `{ includeThinking: false, waitMs: 600000 }` (up to 15 min / `900000`). `read_task` calls `keepAlive()` internally to renew the extension idle timeout automatically, keeping local LLM usage to 2 turns total (start + final result).
+   - **Fire-and-forget (when the user does not need the result immediately)**: Reply with the Gemini `url` right away so the session stays unblocked, and call `read_task` once (`{ includeThinking: false }`) later when checking back.
+4. **Handle status & follow-ups**:
+   - `waiting`: Gemini paused for user input or approval. Read `response.text`; reply via `send_message` if already decided by the user, otherwise ask the user.
+   - `complete`: Read `response.text` and any `response.media` items (keep `includeThinking: false` unless debugging).
+   - For revisions, call `send_message` after `complete`, then wait again with a single `read_task` call.
+5. **Deliver cleanly**:
+   - **Code/PR tasks**: Report the summary, test results, PR/branch link, and Gemini `url`. Skip local re-testing unless local-only verification is needed.
+   - **Media tasks**: Download generated `response.media` files into the target local path, confirm saved paths, and include the Gemini `url`.

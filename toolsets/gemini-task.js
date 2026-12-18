@@ -1,6 +1,6 @@
 /**
  * @module Gemini Task Tools
- * @description Start Gemini Task runs (cloud VM agent with shell and git), pull answers with thinking steps and run status, and send follow-up messages
+ * @description Start Gemini Task runs (cloud VM agent with shell, git, and image/video generation), wait for completion with keepAlive, pull answers and generated media URLs, and send follow-up messages
  * @icon ✨
  * @author Browser for AI Agent
  */
@@ -160,6 +160,36 @@ function isResponseComplete(modelResponse) {
   return Boolean(footer && footer.classList.contains('complete'));
 }
 
+function getMedia(modelResponse) {
+  if (!modelResponse) return [];
+  const seen = new Set();
+  const items = [];
+  const isUiChrome = (el) => Boolean(el.closest('spark-thinking-steps, .response-footer, button, mat-icon'));
+
+  for (const img of modelResponse.querySelectorAll('img[src]')) {
+    if (isUiChrome(img)) continue;
+    const url = img.currentSrc || img.getAttribute('src') || '';
+    if (!url || !/^(https?:|blob:)/i.test(url) || seen.has(url)) continue;
+    const w = img.naturalWidth || img.width || 0;
+    const h = img.naturalHeight || img.height || 0;
+    if ((w && w < 64) || (h && h < 64)) continue;
+    seen.add(url);
+    const alt = (img.getAttribute('alt') || '').trim();
+    items.push(alt ? { type: 'image', url, alt } : { type: 'image', url });
+  }
+
+  for (const video of modelResponse.querySelectorAll('video')) {
+    if (isUiChrome(video)) continue;
+    const url =
+      video.currentSrc || video.getAttribute('src') || video.querySelector('source[src]')?.getAttribute('src') || '';
+    if (!url || !/^(https?:|blob:)/i.test(url) || seen.has(url)) continue;
+    seen.add(url);
+    items.push({ type: 'video', url });
+  }
+
+  return items;
+}
+
 function collectTask({ fromTurn, includeThinking }) {
   const conversationId = getConversationId();
   const url = location.href;
@@ -180,6 +210,8 @@ function collectTask({ fromTurn, includeThinking }) {
       status: complete ? 'complete' : 'running',
       text: modelResponse ? serializeMarkdown(modelResponse.querySelector('message-content .markdown') || modelResponse.querySelector('message-content')) : '',
     };
+    const media = getMedia(modelResponse);
+    if (media.length) response.media = media;
     if (includeThinking) {
       const thinking = modelResponse ? getThinking(modelResponse) : null;
       if (thinking) response.thinking = thinking;
@@ -332,19 +364,20 @@ export async function start_task({ prompt, model } = {}) {
 }
 
 /**
- * Pull the current Gemini Task conversation: status, each turn's prompt and answer markdown, and thinking summary/steps. By default returns only the latest turn; pass fromTurn=0 for the full transcript.
+ * Pull the current Gemini Task conversation: status, each turn's prompt, answer markdown, generated media URLs, and optional thinking summary/steps. By default returns only the latest turn; pass fromTurn=0 for the full transcript.
  * @pattern https://gemini.google.com/*
  * @param {{ fromTurn?: number, includeThinking?: boolean, waitMs?: number }} options
  * @param {number} [options.fromTurn] - First 0-based turn to include (defaults to the latest turn)
- * @param {boolean} [options.includeThinking=true] - Include Gemini's thinking summary and step list
- * @param {number} [options.waitMs=0] - Wait up to this many milliseconds (max 60000) while the latest turn is still running or loading
+ * @param {boolean} [options.includeThinking=false] - Include Gemini's thinking summary and step list
+ * @param {number} [options.waitMs=0] - Wait up to this many milliseconds (max 900000 / 15 min) while the latest turn is still running or loading; renews idle timeout via keepAlive()
  */
-export async function read_task({ fromTurn, includeThinking = true, waitMs = 0 } = {}) {
-  const limit = Math.max(0, Math.min(Number(waitMs) || 0, 60000));
+export async function read_task({ fromTurn, includeThinking = false, waitMs = 0 } = {}, { keepAlive } = {}) {
+  const limit = Math.max(0, Math.min(Number(waitMs) || 0, 900000));
   const deadline = Date.now() + limit;
   let snapshot = collectTask({ fromTurn, includeThinking });
   while (Date.now() < deadline && (snapshot.status === 'running' || snapshot.status === 'loading')) {
-    await sleep(Math.min(400, Math.max(0, deadline - Date.now())));
+    keepAlive?.();
+    await sleep(Math.min(500, Math.max(0, deadline - Date.now())));
     snapshot = collectTask({ fromTurn, includeThinking });
   }
   return snapshot;
