@@ -1,6 +1,6 @@
 /**
  * @module Google Flow Tools
- * @description Inspect project media, configure video/image generation settings, and draft prompts on Google Flow (Veo / Omni / Imagen)
+ * @description Inspect project media, configure video/image generation settings, attach Start/End frames or Ingredients, draft/trigger generation with keepAlive waiting, and extract video URLs on Google Flow (Veo / Omni / Imagen)
  * @icon 🎬
  * @author Browser for AI Agent
  */
@@ -224,7 +224,7 @@ export async function upload_reference_image({ base64, filename, mimeType = 'ima
  * @param {string} [options.slot="Start"] - Target slot: "Start", "End", or "Ingredient"
  * @param {boolean} [options.clearExisting=false] - Remove existing attached thumbnails before attaching
  */
-export async function attach_reference({ filename, slot = 'Start', clearExisting = false }) {
+export async function attach_reference({ filename, slot = 'Start', clearExisting = false } = {}, { keepAlive } = {}) {
   if (!filename) throw new Error('filename is required.');
   await ensureDirectMode();
 
@@ -254,6 +254,7 @@ export async function attach_reference({ filename, slot = 'Start', clearExisting
 
   let sp = null;
   for (let attempt = 0; attempt < 15; attempt++) {
+    keepAlive?.();
     const ov = document.querySelector('.cdk-overlay-container');
     const txt = cleanText(ov);
     sp = [...(ov?.querySelectorAll('span') || [])].find((e) => e.textContent.trim() === filename);
@@ -304,5 +305,80 @@ export function get_media_urls() {
         }
       : null,
     videoUrls: collectFlowVideoUrls(),
+  };
+}
+/**
+ * Wait for in-progress Google Flow generation jobs to finish (up to 15 min) while renewing idle timeout via keepAlive(). Returns updated media counts and any newly detected video URLs.
+ * @pattern https://flow.google.com/project/*
+ * @param {{ waitMs?: number, prevMediaCount?: number, prevVideoUrls?: string[] }} options
+ * @param {number} [options.waitMs=300000] - Maximum wait time in milliseconds (max 900000 / 15 min)
+ * @param {number} [options.prevMediaCount] - Baseline mediaCount captured before starting generation
+ * @param {string[]} [options.prevVideoUrls] - Baseline videoUrls captured before starting generation
+ */
+export async function wait_for_generation({ waitMs = 300000, prevMediaCount, prevVideoUrls } = {}, { keepAlive } = {}) {
+  const limit = Math.max(0, Math.min(Number(waitMs) || 0, 900000));
+  const initial = get_project_state();
+  const baseMedia = Number.isFinite(prevMediaCount) ? prevMediaCount : initial.mediaCount;
+  const baseVideos = new Set(Array.isArray(prevVideoUrls) ? prevVideoUrls : initial.videoUrls);
+  let sawInProgress = initial.inProgress.length > 0;
+  let state = initial;
+  const deadline = Date.now() + limit;
+
+  while (Date.now() < deadline) {
+    keepAlive?.();
+    await sleep(Math.min(1000, Math.max(0, deadline - Date.now())));
+    state = get_project_state();
+    if (state.inProgress.length > 0) {
+      sawInProgress = true;
+      continue;
+    }
+    const newVideoUrls = state.videoUrls.filter((u) => !baseVideos.has(u));
+    if (sawInProgress || state.mediaCount > baseMedia || newVideoUrls.length > 0) {
+      return {
+        completed: true,
+        mediaCount: state.mediaCount,
+        inProgress: state.inProgress,
+        videoUrls: state.videoUrls,
+        newVideoUrls,
+      };
+    }
+  }
+
+  return {
+    completed: false,
+    mediaCount: state.mediaCount,
+    inProgress: state.inProgress,
+    videoUrls: state.videoUrls,
+    newVideoUrls: state.videoUrls.filter((u) => !baseVideos.has(u)),
+  };
+}
+
+/**
+ * Click Start generation in Google Flow (spends credits — only call when explicitly approved by the user) and optionally wait for completion via keepAlive().
+ * @pattern https://flow.google.com/project/*
+ * @param {{ waitMs?: number }} options
+ * @param {number} [options.waitMs=0] - Optional wait time in milliseconds after triggering (max 900000 / 15 min); pass e.g. 300000 to wait in the same call
+ */
+export async function start_generation({ waitMs = 0 } = {}, { keepAlive } = {}) {
+  await ensureDirectMode();
+  const submitBtn = document.querySelector('button[aria-label="Start generation"]');
+  const disabled = Boolean(!submitBtn || submitBtn.disabled || submitBtn.getAttribute('aria-disabled') === 'true');
+  if (disabled) {
+    throw new Error('Start generation button is missing or disabled. Draft a prompt and check settings first.');
+  }
+  const before = get_project_state();
+  submitBtn.click();
+  await sleep(800);
+  if (Number(waitMs) > 0) {
+    const result = await wait_for_generation(
+      { waitMs, prevMediaCount: before.mediaCount, prevVideoUrls: before.videoUrls },
+      { keepAlive },
+    );
+    return { started: true, ...result };
+  }
+  return {
+    started: true,
+    prevMediaCount: before.mediaCount,
+    prevVideoUrls: before.videoUrls,
   };
 }
