@@ -57,6 +57,19 @@ Do **not** delegate when the task strictly depends on unpushed local workspace f
    - **Code/PR tasks**: Report the summary, test results, PR/branch link, and Gemini `url`. Skip local re-testing unless local-only verification is needed.
    - **Media tasks**: Download generated `response.media` files into the target local path, confirm saved paths, and include the Gemini `url`.
 
+## Authenticating CLIs in Gemini Task
+
+Gemini Task's cloud VM has no access to your local credentials, though a reused VM session may retain earlier logins. Follow this protocol whenever a task needs `gh`, `vercel`, `wrangler`, `firebase`, `gcloud`, or similar CLIs:
+
+1. **Always check existing auth first** — Instruct Gemini to run the CLI's status command (`gh auth status`, `vercel whoami`, `wrangler whoami`, `gcloud auth list`, etc.) before attempting login.
+2. **Prefer browser OAuth / device-code flow (never paste raw secrets)** — Never copy local `.env` secrets, SSH keys, or long-lived PATs into Gemini prompts unless the user explicitly asks. Instead, instruct Gemini to start a device/headless login and return the verification URL + one-time code, then complete authorization in the user's already-signed-in browser (or relay the URL/code to the user for approval) and resume via `send_message`.
+3. **Common CLI login patterns**:
+   - **GitHub (`gh` + `git`)**: Run `gh auth status`; if unauthenticated, run `gh auth login -h github.com -p https --web` (prints `https://github.com/login/device` + one-time code), then `gh auth setup-git` so `git push`/`pull` works over HTTPS.
+   - **Vercel (`vercel`) / Fly.io (`flyctl`) / Stripe (`stripe`)**: Check `whoami` first; if unauthenticated, run `<cli> login` to get the verification URL/code and authorize in the browser.
+   - **Firebase (`firebase`) / Google Cloud (`gcloud`)**: Use headless/no-browser flags (`firebase login --no-localhost` or `gcloud auth login --no-launch-browser`) so Gemini prints the auth URL and waits for the pasted authorization code.
+   - **Cloudflare (`wrangler`)**: `wrangler login` relies on a localhost OAuth callback that does not work in a remote VM. For read/deploy tasks, prefer letting Gemini open a PR and letting GitHub Actions deploy; only pass a scoped, short-lived `CLOUDFLARE_API_TOKEN` if the user explicitly provides one.
+   - **Package / registry publish (`npm`, `cargo`, `twine`, `docker`)**: Do not authenticate publish credentials in the cloud VM; let Gemini push code/PRs and rely on CI workflows for releases.
+
 ## Self-Improvement (Known Toolset Gaps)
 
 `toolsets/gemini-task.js` in `mantou132/browser4agent-toolsets` currently lacks verified live-DOM support for three capabilities:
