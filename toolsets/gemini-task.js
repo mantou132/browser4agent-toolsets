@@ -155,9 +155,32 @@ function serializeMarkdown(root) {
     .trim();
 }
 
-function isResponseComplete(modelResponse) {
+function hasActiveStopButton() {
+  return Boolean(document.querySelector('button[aria-label*="Stop"], button[aria-label*="停止"]'));
+}
+
+function getWaitingBannerText(container) {
+  const banner = container?.querySelector('spark-waiting-for-user-banner') || document.querySelector('spark-waiting-for-user-banner');
+  return cleanText(banner);
+}
+
+function findConfirmationButton(container, approve = true) {
+  const scope = container || document.querySelector('chat-window') || document;
+  const pattern = approve ? /^(allow|允许|approve)$/i : /^(don't allow|dont allow|deny|reject|不允许|拒绝)$/i;
+  const candidates = [...scope.querySelectorAll('button')].filter(
+    (b) => !b.disabled && b.getAttribute('aria-disabled') !== 'true',
+  );
+  return candidates.find((b) => pattern.test(cleanText(b))) || null;
+}
+
+function isResponseComplete(modelResponse, isLast = false) {
   const footer = modelResponse.querySelector('.response-footer');
-  return Boolean(footer && footer.classList.contains('complete'));
+  if (footer && footer.classList.contains('complete')) return true;
+  if (!isLast) return Boolean(footer);
+  if (hasActiveStopButton()) return false;
+  const pill = cleanText(document.querySelector('remy-plan-pill'));
+  const hasContent = Boolean(cleanText(modelResponse.querySelector('message-content')));
+  return Boolean(footer && hasContent && /^complete$/i.test(pill));
 }
 
 function getMedia(modelResponse) {
@@ -187,6 +210,15 @@ function getMedia(modelResponse) {
     items.push({ type: 'video', url });
   }
 
+  for (const audio of modelResponse.querySelectorAll('audio')) {
+    if (isUiChrome(audio)) continue;
+    const url =
+      audio.currentSrc || audio.getAttribute('src') || audio.querySelector('source[src]')?.getAttribute('src') || '';
+    if (!url || !/^(https?:|blob:)/i.test(url) || seen.has(url)) continue;
+    seen.add(url);
+    items.push({ type: 'audio', url });
+  }
+
   return items;
 }
 
@@ -203,9 +235,10 @@ function collectTask({ fromTurn, includeThinking }) {
   }
 
   const turns = containers.map((container, index) => {
+    const isLast = index === containers.length - 1;
     const prompt = getUserPrompt(container);
     const modelResponse = container.querySelector('model-response');
-    const complete = modelResponse ? isResponseComplete(modelResponse) : false;
+    const complete = modelResponse ? isResponseComplete(modelResponse, isLast) : false;
     const response = {
       status: complete ? 'complete' : 'running',
       text: modelResponse ? serializeMarkdown(modelResponse.querySelector('message-content .markdown') || modelResponse.querySelector('message-content')) : '',
@@ -221,10 +254,13 @@ function collectTask({ fromTurn, includeThinking }) {
 
   const lastContainer = containers[containers.length - 1];
   const lastModelResponse = lastContainer.querySelector('model-response');
+  const hasConfirmPair = Boolean(
+    findConfirmationButton(lastContainer, true) && findConfirmationButton(lastContainer, false),
+  );
   let status = 'running';
-  if (cleanText(lastContainer.querySelector('spark-waiting-for-user-banner'))) {
+  if (getWaitingBannerText(lastContainer) || hasConfirmPair) {
     status = 'waiting';
-  } else if (lastModelResponse && isResponseComplete(lastModelResponse)) {
+  } else if (lastModelResponse && isResponseComplete(lastModelResponse, true)) {
     status = 'complete';
   }
 
@@ -312,13 +348,15 @@ async function selectModel(model) {
  * @param {string} options.prompt - Task instructions to send to Gemini
  * @param {string} [options.model] - Model name from the mode picker, e.g. "Neon"; omit to keep the current model
  */
-export async function start_task({ prompt, model } = {}) {
+export async function start_task({ prompt, model } = {}, { keepAlive } = {}) {
   if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('prompt is required');
   if (location.hostname !== 'gemini.google.com') throw new Error('Open a Gemini tab (gemini.google.com) first.');
 
   const newChat = document.querySelector('a[aria-label="New chat"]');
   if (!newChat) throw new Error('Gemini "New chat" button not found; wait for the page to load.');
   newChat.click();
+  // Wait for Angular to finish resetting the zero-state Chat/Task segmented toggle after clicking New chat.
+  await sleep(450);
 
   const toggle = await waitFor(
     () => (location.pathname === '/app' ? document.querySelector('chat-spark-toggle') : null),
@@ -333,6 +371,12 @@ export async function start_task({ prompt, model } = {}) {
   if (!taskSelected()) {
     (taskOption.querySelector('button') || taskOption).click();
     await waitFor(taskSelected, 5000, 'Gemini did not switch to Task mode.');
+  }
+  // Double-check after a short settle delay in case Angular reset the toggle asynchronously.
+  await sleep(300);
+  if (!taskSelected()) {
+    (taskOption.querySelector('button') || taskOption).click();
+    await waitFor(taskSelected, 5000, 'Gemini did not stay in Task mode.');
   }
 
   if (model) await selectModel(model);
@@ -353,30 +397,55 @@ export async function start_task({ prompt, model } = {}) {
 
   const conversationId = await waitFor(
     () => {
+      keepAlive?.();
       const id = getConversationId();
       if (!id) return null;
       return getTurns().some((container) => getUserPrompt(container)) ? id : null;
     },
-    15000,
+    25000,
     'Gemini did not start the task conversation.',
   );
   return { conversationId, url: location.href };
 }
 
 /**
+ * Approve or deny a pending Gemini Task confirmation prompt (Allow / 允许 or Don't allow / 不允许) when status is "waiting".
+ * @pattern https://gemini.google.com/*
+ * @param {{ approve?: boolean }} options
+ * @param {boolean} [options.approve=true] - Pass true to click Allow/允许, or false to click Don't allow/不允许
+ */
+export async function approve_waiting({ approve = true } = {}) {
+  const containers = getTurns();
+  const lastContainer = containers.length ? containers[containers.length - 1] : null;
+  const bannerText = getWaitingBannerText(lastContainer);
+  const btn = findConfirmationButton(lastContainer, approve) || findConfirmationButton(document, approve);
+  if (!btn) {
+    return { acted: false, decision: approve ? 'allow' : 'deny', bannerText, reason: 'No matching Allow/Deny confirmation button found.' };
+  }
+  const buttonText = cleanText(btn);
+  btn.click();
+  await sleep(400);
+  return { acted: true, decision: approve ? 'allow' : 'deny', buttonText, bannerText };
+}
+
+/**
  * Pull the current Gemini Task conversation: status, each turn's prompt, answer markdown, generated media URLs, and optional thinking summary/steps. By default returns only the latest turn; pass fromTurn=0 for the full transcript.
  * @pattern https://gemini.google.com/*
- * @param {{ fromTurn?: number, includeThinking?: boolean, waitMs?: number }} options
+ * @param {{ fromTurn?: number, includeThinking?: boolean, waitMs?: number, autoApprove?: boolean }} options
  * @param {number} [options.fromTurn] - First 0-based turn to include (defaults to the latest turn)
  * @param {boolean} [options.includeThinking=false] - Include Gemini's thinking summary and step list
  * @param {number} [options.waitMs=0] - Wait up to this many milliseconds (max 900000 / 15 min) while the latest turn is still running or loading; renews idle timeout via keepAlive()
+ * @param {boolean} [options.autoApprove=false] - Automatically click Allow/允许 on pending VM command confirmation prompts while waiting
  */
-export async function read_task({ fromTurn, includeThinking = false, waitMs = 0 } = {}, { keepAlive } = {}) {
+export async function read_task({ fromTurn, includeThinking = false, waitMs = 0, autoApprove = false } = {}, { keepAlive } = {}) {
   const limit = Math.max(0, Math.min(Number(waitMs) || 0, 900000));
   const deadline = Date.now() + limit;
   let snapshot = collectTask({ fromTurn, includeThinking });
-  while (Date.now() < deadline && (snapshot.status === 'running' || snapshot.status === 'loading')) {
+  while (Date.now() < deadline && (snapshot.status === 'running' || snapshot.status === 'loading' || (autoApprove && snapshot.status === 'waiting'))) {
     keepAlive?.();
+    if (autoApprove && snapshot.status === 'waiting') {
+      await approve_waiting({ approve: true });
+    }
     await sleep(Math.min(500, Math.max(0, deadline - Date.now())));
     snapshot = collectTask({ fromTurn, includeThinking });
   }
@@ -396,7 +465,7 @@ export async function send_message({ prompt } = {}) {
 
   const containers = getTurns();
   const lastModelResponse = containers.length ? containers[containers.length - 1].querySelector('model-response') : null;
-  if (containers.length && (!lastModelResponse || !isResponseComplete(lastModelResponse))) {
+  if (containers.length && (!lastModelResponse || !isResponseComplete(lastModelResponse, true))) {
     throw new Error('Gemini is still responding. Wait for the current turn to finish before sending another message.');
   }
 

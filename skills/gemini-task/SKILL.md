@@ -20,10 +20,11 @@ Use Gemini Task when the job can run in Gemini's cloud VM or built-in media tool
    - Implementing features, fixing bugs, refactoring, or adding tests on a remote GitHub repository.
    - Ask Gemini to run tests/lint/build inside its cloud VM and open a PR directly.
    - **Avoid duplicate local test runs**: If Gemini's cloud VM already ran and passed the full test suite (and CI is green), do **not** pull the branch locally just to re-run the same tests. Only `git fetch` / `gh pr checkout` locally when verification requires local-only services, GUI/device behavior, or the user explicitly asks to test locally.
-2. **Batch image & video asset generation (replaces `genimg` quota)**:
-   - Generating game sprites, UI icons, illustrations, marketing images, or short videos via Gemini's built-in image (Nano Banana) and video generation.
+2. **Batch image, video & native voiceover generation (replaces `genimg` / `edge-tts`)**:
+   - Generating game sprites, UI icons, illustrations, marketing images, short videos, or **natural voiceovers** via Gemini's built-in image (Nano Banana), video, and **24 kHz WAV native Text-to-Speech** tools (supports `zh-CN` Chinese-English mixed narration, tone/pace/emotion styling, and `<short pause>` tags — far more natural than `edge-tts`).
+   - Note on video models: Gemini Task's built-in video tool does **not** expose model selection (the video model is chosen automatically). Use `google-flow` when you need explicit model/resolution control (e.g. `Veo 3.1 - Lite` or `Omni 1.2 Flash 360p/720p`).
    - Prefer batching multiple related assets in a single Gemini Task run with explicit specs (count, aspect ratio, style, transparent/solid background, naming). When useful, ask Gemini to post-process in its VM (resize, crop, convert format, pack, or commit to a repo branch).
-   - After completion, download the returned `response.media` URLs to the local project directory (using browser cookies via `get_cookies` if authenticated download is required).
+   - After completion, download the returned `response.media` URLs to the local project directory. When downloading `contribution.usercontent.google.com` URLs via `curl`, fetch cookies **only** for `https://contribution.usercontent.google.com/` via `get_cookies` (do not mix `gemini.google.com`'s `OSID` cookie, which causes HTTP 401).
 3. **Research & standalone scripting**:
    - Long-running research, data processing, conversions, or report generation that does not depend on unpushed local files or local-only secrets/services.
 
@@ -50,7 +51,7 @@ Do **not** delegate when the task strictly depends on unpushed local workspace f
    - **Wait for result directly (default)**: Call `read_task` **once** with `{ includeThinking: false, waitMs: 600000 }` (up to 15 min / `900000`). `read_task` calls `keepAlive()` internally to renew the extension idle timeout automatically, keeping local LLM usage to 2 turns total (start + final result).
    - **Fire-and-forget (when the user does not need the result immediately)**: Reply with the Gemini `url` right away so the session stays unblocked, and call `read_task` once (`{ includeThinking: false }`) later when checking back.
 4. **Handle status & follow-ups**:
-   - `waiting`: Gemini paused for user input or approval. Read `response.text`; reply via `send_message` if already decided by the user, otherwise ask the user.
+   - `waiting`: Gemini paused for user input or a potentially unsafe VM command confirmation (`Allow` / `允许`). Read `response.text`; if the action is safe and already authorized by the user, call `approve_waiting({ approve: true })` (or pass `autoApprove: true` to `read_task`), or reply via `send_message`; otherwise ask the user first.
    - `complete`: Read `response.text` and any `response.media` items (keep `includeThinking: false` unless debugging).
    - For revisions, call `send_message` after `complete`, then wait again with a single `read_task` call.
 5. **Deliver cleanly**:
@@ -72,11 +73,10 @@ Gemini Task's cloud VM has no access to your local credentials, though a reused 
 
 ## Self-Improvement (Known Toolset Gaps)
 
-`toolsets/gemini-task.js` in `mantou132/browser4agent-toolsets` currently lacks verified live-DOM support for three capabilities:
+`toolsets/gemini-task.js` in `mantou132/browser4agent-toolsets` currently lacks verified live-DOM support for two remaining capabilities:
 
-1. **Auto-approving `waiting` permission prompts** (clicking the Allow/Approve button inside/near `spark-waiting-for-user-banner`, e.g., via an `approve_waiting` tool or `autoApprove` option in `read_task`).
-2. **Uploading local files** into Gemini's prompt composer (discovering the real `input[type="file"]` / upload trigger or using CDP `DOM.setFileInputFiles`).
-3. **Downloading artifact chips & full-resolution originals** (extracting/triggering download buttons for non-media VM output files such as zips/code bundles, and clicking the full-res image download action when `<img>` `src` is a preview).
+1. **Uploading local files** into Gemini's prompt composer (discovering the real `input[type="file"]` / upload trigger or using CDP `DOM.setFileInputFiles`).
+2. **Downloading artifact chips (`<generated-file>`) & full-resolution originals** (extracting/triggering download buttons for non-media VM output files such as WAV/zips/code bundles, and clicking the full-res image download action when `<img>` `src` is a preview).
 
 When you hit any of these gaps during a real Gemini Task session (or if any existing selector breaks due to a Gemini UI update):
 
