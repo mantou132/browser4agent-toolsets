@@ -89,13 +89,14 @@ export function get_upload_form() {
 /**
  * Fill in the upload form for the user to review and publish; it never clicks 立即投稿 or 存草稿. Tags replace the current ones (Bilibili pre-fills guesses, often unrelated). Returns the form as read back, with any required fields still missing. The video file and a custom cover are chosen with file inputs, which page scripts cannot fill
  * @pattern https://member.bilibili.com/platform/upload/video/*
- * @param {{ title?: string, description?: string, tags?: string[], declaration?: string }} options
+ * @param {{ title?: string, description?: string, zone?: string, tags?: string[], declaration?: string }} options
  * @param {string} [options.title] - Video title, up to 80 characters
  * @param {string} [options.description] - Plain-text description (简介), up to 2000 characters; newlines are kept
+ * @param {string} [options.zone] - Partition/category (分区) name, such as 科技数码, 人工智能, 游戏, 知识
  * @param {string[]} [options.tags] - Up to 10 tags of at most 20 characters each, replacing the current tags
  * @param {string} [options.declaration] - Creation declaration (创作声明) option text, such as 内容无需标注, 含AI生成内容, 含虚构演绎内容, 内容含营销信息, 个人观点，仅供参考 or 内容为转载
  */
-export async function draft_upload({ title, description, tags, declaration } = {}) {
+export async function draft_upload({ title, description, zone, tags, declaration } = {}) {
   const { app, title: titleInput } = uploadForm();
 
   if (title !== undefined) {
@@ -108,6 +109,23 @@ export async function draft_upload({ title, description, tags, declaration } = {
     const quill = app.querySelector('.archive-info-editor .ql-container')?.__quill;
     if (!quill) throw new Error('The description editor is not ready; wait for the form to finish loading and retry');
     quill.setText(description, 'user');
+  }
+
+  if (zone !== undefined) {
+    const trigger = app.querySelector('.select-controller');
+    if (!trigger) throw new Error('Zone selector (.select-controller) not found');
+    trigger.click();
+    const items = await waitFor(() => {
+      const found = [...document.querySelectorAll('.drop-list-v2-item, .f-item-content, .item-main')].filter((el) => text(el));
+      return found.length ? found : null;
+    });
+    const match = items?.find((el) => text(el) === zone) || items?.find((el) => text(el).includes(zone));
+    if (!match) {
+      document.body.click();
+      throw new Error(`No zone "${zone}"; options: ${(items || []).map(text).slice(0, 30).join(', ')}`);
+    }
+    match.click();
+    await sleep(300);
   }
 
   const rejected = [];
@@ -162,5 +180,57 @@ export async function draft_upload({ title, description, tags, declaration } = {
     ...form,
     ...(missing.length && { missing }),
     ...(rejected.length && { rejected_tags: rejected }),
+  };
+}
+
+/**
+ * Open the cover upload/editor dialog so its image file input (`input[type=file][accept*=image]`) is mounted in the DOM for CDP DOM.setFileInputFiles
+ * @pattern https://member.bilibili.com/platform/upload/video/*
+ */
+export async function open_cover_dialog() {
+  const { app } = uploadForm();
+  const trigger =
+    app.querySelector('.cover-v2-preview, .cover-upload, .cover-main') ||
+    [...app.querySelectorAll('span, div, button')].find((el) => text(el) === '添加封面' || text(el) === '更改封面');
+  if (!trigger) throw new Error('Cover trigger button not found');
+  trigger.click();
+  const input = await waitFor(() => document.querySelector('input[type="file"][accept*="image"]'), 4000);
+  return {
+    opened: Boolean(input),
+    selector: 'input[type=file][accept*=image]',
+  };
+}
+
+/**
+ * Click 完成 in the open cover editor dialog to save the uploaded cover
+ * @pattern https://member.bilibili.com/platform/upload/video/*
+ */
+export async function confirm_cover() {
+  const doneBtn = await waitFor(
+    () => [...document.querySelectorAll('button, span, div')].find((el) => text(el) === '完成' && el.offsetParent !== null),
+    3000,
+  );
+  if (!doneBtn) throw new Error('Cover dialog 完成 button not found');
+  doneBtn.click();
+  await sleep(1500);
+  const { app } = uploadForm();
+  return { confirmed: true, cover_set: hasCover(app) };
+}
+
+/**
+ * Click 立即投稿 to submit the video upload form. Only call this when the user explicitly asked to publish
+ * @pattern https://member.bilibili.com/platform/upload/video/*
+ */
+export async function submit_upload() {
+  const btn =
+    document.querySelector('.submit-add') ||
+    [...document.querySelectorAll('span, button, div')].find((el) => text(el) === '立即投稿' && el.children.length === 0);
+  if (!btn) throw new Error('Submit button (立即投稿) not found');
+  btn.scrollIntoView({ block: 'center' });
+  btn.click();
+  const succeeded = await waitFor(() => document.body.innerText.includes('稿件投递成功'), 6000);
+  return {
+    submitted: Boolean(succeeded),
+    url: location.href,
   };
 }
