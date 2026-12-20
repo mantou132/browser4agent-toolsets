@@ -21,6 +21,13 @@ function isAgentModeOn() {
 }
 
 async function ensureDirectMode() {
+  // Unstick background-tab loading overlay if its CSS fade-out animation paused while tab was inactive.
+  const loadingPage = document.querySelector('flow-loading-page');
+  if (loadingPage) {
+    loadingPage.dispatchEvent(new AnimationEvent('animationend', { bubbles: true }));
+    loadingPage.dispatchEvent(new TransitionEvent('transitionend', { bubbles: true }));
+    await sleep(150);
+  }
   // Close the right-hand agent side panel if it is open so the bottom direct prompt bar is visible.
   const closePanel = document.querySelector('flow-agent-panel button[aria-label="Close"]');
   if (closePanel) {
@@ -47,51 +54,139 @@ function collectFlowVideoUrls() {
     if (src.startsWith('http')) add(src);
   }
   for (const entry of performance.getEntriesByType('resource')) {
-    if (entry.name.includes('flow-content.google/video/')) {
+    if (
+      entry.name.includes('flow-content.google/video/') ||
+      (entry.initiatorType === 'video' && entry.name.startsWith('http'))
+    ) {
       add(entry.name);
     }
   }
   return urls;
 }
 
+function getMainSettingsButton() {
+  const btns = [...document.querySelectorAll('button[aria-label="Settings trigger"]')];
+  return btns.find((b) => b.getBoundingClientRect().width > 0 && cleanText(b).length > 0) || btns[0] || null;
+}
+
+function collectFlowImageUrls() {
+  const seen = new Set();
+  const urls = [];
+  for (const img of document.querySelectorAll('img')) {
+    const rect = img.getBoundingClientRect();
+    if (rect.width < 120 || rect.height < 80) continue;
+    const src = img.currentSrc || img.src || '';
+    if (!src.startsWith('http') || seen.has(src)) continue;
+    if (/googleusercontent\.com\/a\/|gstatic\.com\/|avatar/i.test(src)) continue;
+    seen.add(src);
+    urls.push(src);
+  }
+  return urls;
+}
+
 /**
- * Inspect the current Google Flow project: title, active mode, generation settings, media count, in-progress jobs, and loaded video URLs.
+ * List existing projects on the Google Flow homepage (dismisses walkthrough if open and switches to the Projects tab).
+ * @pattern https://flow.google.com/*
+ */
+export async function list_projects() {
+  const skip = [...document.querySelectorAll('flow-home-walkthrough-card button')].find(
+    (b) => cleanText(b) === 'Skip',
+  );
+  if (skip) {
+    skip.click();
+    await sleep(300);
+  }
+  const projTab = document.querySelector('#flow-home-page-0-tab-projects');
+  if (projTab) {
+    projTab.click();
+    await sleep(1000);
+  }
+  const projects = [...document.querySelectorAll('a[href^="/project/"]')].map((a) => ({
+    title: (a.getAttribute('aria-label') || cleanText(a)).replace(/^Open project:\s*/i, '').trim(),
+    href: a.getAttribute('href'),
+    url: new URL(a.getAttribute('href'), location.origin).href,
+  }));
+  return { url: location.href, count: projects.length, projects };
+}
+
+/**
+ * Create a new project from the Google Flow homepage and wait for the project workspace to load.
+ * @pattern https://flow.google.com/*
+ */
+export async function create_project() {
+  const skip = [...document.querySelectorAll('flow-home-walkthrough-card button')].find(
+    (b) => cleanText(b) === 'Skip',
+  );
+  if (skip) {
+    skip.click();
+    await sleep(300);
+  }
+  const projTab = document.querySelector('#flow-home-page-0-tab-projects');
+  if (projTab) {
+    projTab.click();
+    await sleep(800);
+  }
+  const newBtn = [...document.querySelectorAll('button')].find((b) => cleanText(b).includes('New project'));
+  if (!newBtn) {
+    throw new Error('New project button not found. Navigate to https://flow.google.com/ first.');
+  }
+  newBtn.click();
+  const deadline = Date.now() + 15000;
+  while (Date.now() < deadline && !location.pathname.startsWith('/project/')) {
+    await sleep(250);
+  }
+  if (!location.pathname.startsWith('/project/')) {
+    throw new Error('Timed out waiting for the new Google Flow project to open.');
+  }
+  await sleep(1000);
+  return { url: location.href, title: document.title };
+}
+
+/**
+ * Inspect the current Google Flow project: title, active mode, generation settings, media count, in-progress jobs, credit warnings, and loaded video/image URLs.
  * @pattern https://flow.google.com/project/*
  */
 export function get_project_state() {
   const heading = document.querySelector('flow-navigation-header [role="heading"]');
-  const settingsBtn = document.querySelector('button[aria-label="Settings trigger"]');
+  const settingsBtn = getMainSettingsButton();
   const mediaTiles = [...document.querySelectorAll('img')].filter((im) => im.getBoundingClientRect().width > 160);
   const inProgress = [...document.querySelectorAll('[role=progressbar], [class*=progress], [class*=percent]')]
     .map(cleanText)
     .filter((t) => /\d+%/.test(t));
+  const closeBannerBtn = document.querySelector('button[aria-label="Dismiss credit banner"]');
+  const creditBanner = closeBannerBtn
+    ? cleanText(closeBannerBtn.parentElement?.parentElement || closeBannerBtn.parentElement)
+    : null;
 
   return {
     projectTitle: cleanText(heading) || document.title,
     url: location.href,
     agentMode: isAgentModeOn(),
     currentSettings: cleanText(settingsBtn),
+    creditBanner,
     mediaCount: mediaTiles.length,
     inProgress,
     videoUrls: collectFlowVideoUrls(),
+    imageUrls: collectFlowImageUrls(),
   };
 }
 
 /**
- * Switch Google Flow to direct generation mode (off Flow Agent) and configure Video/Image mode, Frames/Ingredients sub-mode, model, aspect ratio, output count, and resolution.
+ * Switch Google Flow to direct generation mode (off Flow Agent) and configure Video/Image mode, Frames/Ingredients sub-mode, model, aspect ratio, output count, resolution, and thinking level.
  * @pattern https://flow.google.com/project/*
- * @param {{ mode?: string, subMode?: string, model?: string, aspectRatio?: string, count?: number, resolution?: string }} options
+ * @param {{ mode?: string, subMode?: string, model?: string, aspectRatio?: string, count?: number, resolution?: string, thinkingLevel?: string }} options
  * @param {string} [options.mode] - Generation media type ("Video" or "Image")
  * @param {string} [options.subMode] - Video sub-mode ("Frames" for Start/End frame chaining or "Ingredients" for character/object reference locking)
- * @param {string} [options.model] - Model name substring, e.g. "Veo 3.1 - Fast", "Veo 3.1 - Quality", "Omni 1.2 Flash"
+ * @param {string} [options.model] - Model name substring, e.g. "Veo 3.1 - Lite", "Omni 1.2 Flash", "Nano Banana 3", "Nano Banana 2.1"
  * @param {string} [options.aspectRatio] - Output aspect ratio ("16:9", "9:16", "4:3", "1:1", or "3:4")
  * @param {number} [options.count] - Number of outputs per run (1, 2, 3, or 4; use 1 to minimize credit usage)
  * @param {string} [options.resolution] - Output resolution when supported by the selected model ("360p" or "720p")
+ * @param {string} [options.thinkingLevel] - Image model thinking level ("Low", "Medium", "High", or "Extra thorough")
  */
-export async function configure_generation({ mode, subMode, model, aspectRatio, count, resolution } = {}) {
+export async function configure_generation({ mode, subMode, model, aspectRatio, count, resolution, thinkingLevel } = {}) {
   await ensureDirectMode();
 
-  const settingsBtn = document.querySelector('button[aria-label="Settings trigger"]');
+  const settingsBtn = getMainSettingsButton();
   if (!settingsBtn) {
     throw new Error('Generation settings button not found. Open a Google Flow project media view first.');
   }
@@ -122,8 +217,8 @@ export async function configure_generation({ mode, subMode, model, aspectRatio, 
     const opened = await clickOption(
       (el) =>
         el.matches('button, [role=combobox]') &&
-        /Veo|Omni|Nano|Imagen|arrow_drop_down/i.test(cleanText(el)) &&
-        !cleanText(el).includes('16:9'),
+        /Veo|Omni|Nano|Banana|Imagen|arrow_drop_down/i.test(cleanText(el)) &&
+        !/\b(16:9|9:16|4:3|3:4|1:1)\b/.test(cleanText(el)),
     );
     if (opened) {
       const target = model.toLowerCase();
@@ -135,10 +230,32 @@ export async function configure_generation({ mode, subMode, model, aspectRatio, 
     }
   }
   if (aspectRatio) {
-    await clickOption((el) => cleanText(el).includes(aspectRatio));
+    const directClicked = await clickOption(
+      (el) =>
+        !cleanText(el).includes('arrow_drop_down') &&
+        cleanText(el).includes(aspectRatio),
+    );
+    if (!directClicked) {
+      const ratioDrop = await clickOption(
+        (el) =>
+          el.matches('button, [role=combobox]') &&
+          /\b(16:9|9:16|4:3|3:4|1:1)\b/.test(cleanText(el)),
+      );
+      if (ratioDrop) {
+        await clickOption(
+          (el) =>
+            el.matches('[role=menuitem], [role=option], .mat-mdc-menu-item') &&
+            cleanText(el).includes(aspectRatio),
+        );
+      }
+    }
   }
   if (resolution) {
-    await clickOption((el) => cleanText(el) === resolution);
+    await clickOption((el) => cleanText(el).startsWith(resolution));
+  }
+  if (thinkingLevel) {
+    const target = thinkingLevel.toLowerCase();
+    await clickOption((el) => cleanText(el).toLowerCase() === target);
   }
   if (count != null) {
     const label = `x${count}`;
@@ -147,11 +264,14 @@ export async function configure_generation({ mode, subMode, model, aspectRatio, 
 
   const overlayText = cleanText(getOverlay());
   const creditMatch = overlayText.match(/Generating will use \d+ credits?/i);
-  document.querySelector('.cdk-overlay-backdrop')?.click();
-  await sleep(250);
+  const backdrops = document.querySelectorAll('.cdk-overlay-backdrop');
+  for (let i = backdrops.length - 1; i >= 0; i--) {
+    backdrops[i].click();
+    await sleep(150);
+  }
 
   return {
-    settingsText: cleanText(document.querySelector('button[aria-label="Settings trigger"]')),
+    settingsText: cleanText(getMainSettingsButton()),
     creditEstimate: creditMatch ? creditMatch[0] : null,
   };
 }
@@ -186,7 +306,7 @@ export async function draft_prompt({ prompt }) {
   return {
     drafted: true,
     length: prompt.length,
-    settingsText: cleanText(document.querySelector('button[aria-label="Settings trigger"]')),
+    settingsText: cleanText(getMainSettingsButton()),
     readyToGenerate: !disabled,
     note: 'Prompt drafted. Review the settings and click Start generation to spend credits.',
   };
@@ -290,10 +410,22 @@ export async function attach_reference({ filename, slot = 'Start', clearExisting
 }
 
 /**
- * Extract signed direct video CDN URLs from the current Google Flow edit view or browser resource timeline.
+ * Extract signed direct video and image CDN URLs from the current Google Flow project view or browser resource timeline. Hover-probes recent media tiles when no <video> elements are mounted yet.
  * @pattern https://flow.google.com/project/*
  */
-export function get_media_urls() {
+export async function get_media_urls() {
+  let videoUrls = collectFlowVideoUrls();
+  if (!videoUrls.length) {
+    const tiles = [...document.querySelectorAll('.tiles-container [role=listitem], .tiles-container img')];
+    for (const el of tiles.slice(0, 6)) {
+      el.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+      el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+    }
+    if (tiles.length) {
+      await sleep(800);
+      videoUrls = collectFlowVideoUrls();
+    }
+  }
   const video = document.querySelector('video');
   return {
     currentVideo: video
@@ -304,22 +436,25 @@ export function get_media_urls() {
           duration: Number.isFinite(video.duration) ? Number(video.duration.toFixed(2)) : null,
         }
       : null,
-    videoUrls: collectFlowVideoUrls(),
+    videoUrls,
+    imageUrls: collectFlowImageUrls(),
   };
 }
 /**
- * Wait for in-progress Google Flow generation jobs to finish (up to 15 min) while renewing idle timeout via keepAlive(). Returns updated media counts and any newly detected video URLs.
+ * Wait for in-progress Google Flow generation jobs to finish (up to 15 min) while renewing idle timeout via keepAlive(). Returns updated media counts and any newly detected video/image URLs.
  * @pattern https://flow.google.com/project/*
- * @param {{ waitMs?: number, prevMediaCount?: number, prevVideoUrls?: string[] }} options
+ * @param {{ waitMs?: number, prevMediaCount?: number, prevVideoUrls?: string[], prevImageUrls?: string[] }} options
  * @param {number} [options.waitMs=300000] - Maximum wait time in milliseconds (max 900000 / 15 min)
  * @param {number} [options.prevMediaCount] - Baseline mediaCount captured before starting generation
  * @param {string[]} [options.prevVideoUrls] - Baseline videoUrls captured before starting generation
+ * @param {string[]} [options.prevImageUrls] - Baseline imageUrls captured before starting generation
  */
-export async function wait_for_generation({ waitMs = 300000, prevMediaCount, prevVideoUrls } = {}, { keepAlive } = {}) {
+export async function wait_for_generation({ waitMs = 300000, prevMediaCount, prevVideoUrls, prevImageUrls } = {}, { keepAlive } = {}) {
   const limit = Math.max(0, Math.min(Number(waitMs) || 0, 900000));
   const initial = get_project_state();
   const baseMedia = Number.isFinite(prevMediaCount) ? prevMediaCount : initial.mediaCount;
   const baseVideos = new Set(Array.isArray(prevVideoUrls) ? prevVideoUrls : initial.videoUrls);
+  const baseImages = new Set(Array.isArray(prevImageUrls) ? prevImageUrls : initial.imageUrls);
   let sawInProgress = initial.inProgress.length > 0;
   let state = initial;
   const deadline = Date.now() + limit;
@@ -333,13 +468,16 @@ export async function wait_for_generation({ waitMs = 300000, prevMediaCount, pre
       continue;
     }
     const newVideoUrls = state.videoUrls.filter((u) => !baseVideos.has(u));
-    if (sawInProgress || state.mediaCount > baseMedia || newVideoUrls.length > 0) {
+    const newImageUrls = state.imageUrls.filter((u) => !baseImages.has(u));
+    if (sawInProgress || state.mediaCount > baseMedia || newVideoUrls.length > 0 || newImageUrls.length > 0) {
       return {
         completed: true,
         mediaCount: state.mediaCount,
         inProgress: state.inProgress,
         videoUrls: state.videoUrls,
         newVideoUrls,
+        imageUrls: state.imageUrls,
+        newImageUrls,
       };
     }
   }
@@ -350,6 +488,8 @@ export async function wait_for_generation({ waitMs = 300000, prevMediaCount, pre
     inProgress: state.inProgress,
     videoUrls: state.videoUrls,
     newVideoUrls: state.videoUrls.filter((u) => !baseVideos.has(u)),
+    imageUrls: state.imageUrls,
+    newImageUrls: state.imageUrls.filter((u) => !baseImages.has(u)),
   };
 }
 
@@ -371,7 +511,7 @@ export async function start_generation({ waitMs = 0 } = {}, { keepAlive } = {}) 
   await sleep(800);
   if (Number(waitMs) > 0) {
     const result = await wait_for_generation(
-      { waitMs, prevMediaCount: before.mediaCount, prevVideoUrls: before.videoUrls },
+      { waitMs, prevMediaCount: before.mediaCount, prevVideoUrls: before.videoUrls, prevImageUrls: before.imageUrls },
       { keepAlive },
     );
     return { started: true, ...result };
@@ -380,5 +520,6 @@ export async function start_generation({ waitMs = 0 } = {}, { keepAlive } = {}) 
     started: true,
     prevMediaCount: before.mediaCount,
     prevVideoUrls: before.videoUrls,
+    prevImageUrls: before.imageUrls,
   };
 }
