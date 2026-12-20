@@ -1,6 +1,6 @@
 /**
  * @module Gemini Task Tools
- * @description Start Gemini Task runs (cloud VM agent with shell, git, and image/video generation), wait for completion with keepAlive, pull answers and generated media URLs, and send follow-up messages
+ * @description Start Gemini Task runs (cloud VM agent with shell, git, native TTS, and image/video generation), upload files, auto-approve confirmations, wait with keepAlive, pull answers/media/artifacts, and send follow-up messages
  * @icon ✨
  * @author Browser for AI Agent
  */
@@ -183,6 +183,14 @@ function isResponseComplete(modelResponse, isLast = false) {
   return Boolean(footer && hasContent && /^complete$/i.test(pill));
 }
 
+function extractUrlFilename(url) {
+  try {
+    return new URL(url).searchParams.get('filename') || null;
+  } catch {
+    return null;
+  }
+}
+
 function getMedia(modelResponse) {
   if (!modelResponse) return [];
   const seen = new Set();
@@ -193,12 +201,17 @@ function getMedia(modelResponse) {
     if (isUiChrome(img)) continue;
     const url = img.currentSrc || img.getAttribute('src') || '';
     if (!url || !/^(https?:|blob:)/i.test(url) || seen.has(url)) continue;
+    if (/gstatic\.com\/_\/boq-gemini-web-uiserver\//i.test(url)) continue;
     const w = img.naturalWidth || img.width || 0;
     const h = img.naturalHeight || img.height || 0;
     if ((w && w < 64) || (h && h < 64)) continue;
     seen.add(url);
     const alt = (img.getAttribute('alt') || '').trim();
-    items.push(alt ? { type: 'image', url, alt } : { type: 'image', url });
+    const filename = extractUrlFilename(url);
+    const item = { type: 'image', url };
+    if (alt) item.alt = alt;
+    if (filename) item.filename = filename;
+    items.push(item);
   }
 
   for (const video of modelResponse.querySelectorAll('video')) {
@@ -207,7 +220,14 @@ function getMedia(modelResponse) {
       video.currentSrc || video.getAttribute('src') || video.querySelector('source[src]')?.getAttribute('src') || '';
     if (!url || !/^(https?:|blob:)/i.test(url) || seen.has(url)) continue;
     seen.add(url);
-    items.push({ type: 'video', url });
+    const filename = extractUrlFilename(url);
+    const isAudio =
+      Boolean(video.closest('.audio-video-player')) ||
+      /\.(wav|mp3|ogg|m4a|flac)$/i.test(filename || '') ||
+      /filename=[^&]+\.(wav|mp3|ogg|m4a|flac)\b/i.test(url);
+    const item = { type: isAudio ? 'audio' : 'video', url };
+    if (filename) item.filename = filename;
+    items.push(item);
   }
 
   for (const audio of modelResponse.querySelectorAll('audio')) {
@@ -216,10 +236,51 @@ function getMedia(modelResponse) {
       audio.currentSrc || audio.getAttribute('src') || audio.querySelector('source[src]')?.getAttribute('src') || '';
     if (!url || !/^(https?:|blob:)/i.test(url) || seen.has(url)) continue;
     seen.add(url);
-    items.push({ type: 'audio', url });
+    const filename = extractUrlFilename(url);
+    const item = { type: 'audio', url };
+    if (filename) item.filename = filename;
+    items.push(item);
   }
 
   return items;
+}
+
+function findDownloadControls(modelResponse) {
+  if (!modelResponse) return [];
+  const seen = new Set();
+  const controls = [];
+  const add = (el, url, filename) => {
+    if (!el || seen.has(el)) return;
+    seen.add(el);
+    const label = el.getAttribute('aria-label') || cleanText(el) || 'Download';
+    controls.push({ el, label, filename: filename || extractUrlFilename(url || ''), url: url || null });
+  };
+
+  for (const gf of modelResponse.querySelectorAll('generated-file')) {
+    const mediaEl = gf.querySelector('video, audio, source[src], a[href]');
+    const url = mediaEl?.currentSrc || mediaEl?.getAttribute('src') || mediaEl?.getAttribute('href') || null;
+    const btn = gf.querySelector('button[aria-label*="Download"], button[aria-label*="下载"], a[download]');
+    if (btn) add(btn, url, null);
+  }
+
+  for (const btn of modelResponse.querySelectorAll(
+    'button[aria-label*="Download full size"], button[aria-label*="Download"], button[aria-label*="下载"], a[download]',
+  )) {
+    if (btn.closest('spark-thinking-steps, .response-footer')) continue;
+    const href = btn.tagName === 'A' ? btn.getAttribute('href') : null;
+    add(btn, href, btn.getAttribute('download') || null);
+  }
+
+  return controls;
+}
+
+function getArtifacts(modelResponse) {
+  return findDownloadControls(modelResponse).map(({ label, filename, url }, index) => {
+    const item = { index, label };
+    if (filename) item.filename = filename;
+    if (url) item.url = url;
+    return item;
+  });
 }
 
 function collectTask({ fromTurn, includeThinking }) {
@@ -245,6 +306,8 @@ function collectTask({ fromTurn, includeThinking }) {
     };
     const media = getMedia(modelResponse);
     if (media.length) response.media = media;
+    const artifacts = getArtifacts(modelResponse);
+    if (artifacts.length) response.artifacts = artifacts;
     if (includeThinking) {
       const thinking = modelResponse ? getThinking(modelResponse) : null;
       if (thinking) response.thinking = thinking;
@@ -493,4 +556,86 @@ export async function send_message({ prompt } = {}) {
     'Gemini did not add the new message to the conversation.',
   );
   return { conversationId, url: location.href, turnCount };
+}
+
+/**
+ * Upload a local file (Base64) into Gemini's prompt composer so it is attached to the next prompt or follow-up message.
+ * @pattern https://gemini.google.com/*
+ * @param {{ base64: string, filename: string, mimeType?: string }} options
+ * @param {string} options.base64 - Base64-encoded file bytes (without data URL prefix)
+ * @param {string} options.filename - Filename including extension (e.g. "spec.md" or "frame.png")
+ * @param {string} [options.mimeType="application/octet-stream"] - MIME type of the file
+ */
+export async function upload_file({ base64, filename, mimeType = 'application/octet-stream' } = {}) {
+  if (!base64 || !filename) throw new Error('Both base64 and filename are required.');
+
+  const isMedia = /^(image|video)\//i.test(mimeType) || /\.(png|jpe?g|webp|gif|mp4|mov|webm)$/i.test(filename);
+  const inputs = [...document.querySelectorAll('input[type="file"].hidden-file-input')];
+  const inArea = inputs.filter((i) => i.closest('input-area-v2'));
+  const pool = inArea.length ? inArea : inputs;
+  const target =
+    (isMedia
+      ? pool.find((i) => (i.accept || '').includes('image/'))
+      : pool.find((i) => (i.accept || '').includes('.txt'))) || pool[pool.length - 1];
+  if (!target) {
+    throw new Error('Gemini file upload input not found. Open a Gemini chat or new chat page first.');
+  }
+
+  const countUploads = () =>
+    performance.getEntriesByType('resource').filter((e) => e.name.includes('push.clients6.google.com/upload')).length;
+  const beforeUploads = countUploads();
+
+  const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+  const file = new File([bytes], filename, { type: mimeType });
+  const dt = new DataTransfer();
+  dt.items.add(file);
+  target.files = dt.files;
+  target.dispatchEvent(new Event('change', { bubbles: true }));
+
+  const uploaded = await waitFor(
+    () => (countUploads() > beforeUploads ? true : null),
+    10000,
+    'Timed out waiting for Gemini to upload the file.',
+  );
+  await sleep(400);
+  return { uploaded, filename, bytes: bytes.length, mimeType };
+}
+
+/**
+ * Trigger a browser download for a generated artifact chip (e.g. WAV audio, zip, code bundle, or full-resolution image) in a Gemini Task turn.
+ * @pattern https://gemini.google.com/*
+ * @param {{ turnIndex?: number, index?: number, filename?: string }} options
+ * @param {number} [options.turnIndex] - 0-based turn index (defaults to the latest turn)
+ * @param {number} [options.index=0] - 0-based artifact index from response.artifacts
+ * @param {string} [options.filename] - Optional filename substring to match instead of index
+ */
+export async function download_artifact({ turnIndex, index = 0, filename } = {}) {
+  const containers = getTurns();
+  if (!containers.length) throw new Error('No Gemini conversation turns found on the current page.');
+  const targetIdx = Number.isFinite(turnIndex)
+    ? Math.max(0, Math.min(Math.floor(turnIndex), containers.length - 1))
+    : containers.length - 1;
+  const controls = findDownloadControls(containers[targetIdx].querySelector('model-response'));
+  if (!controls.length) {
+    throw new Error(`No downloadable artifacts found in turn ${targetIdx}.`);
+  }
+
+  let match = null;
+  if (filename) {
+    const needle = String(filename).toLowerCase();
+    match = controls.find(
+      (c) => (c.filename || '').toLowerCase().includes(needle) || c.label.toLowerCase().includes(needle),
+    );
+  }
+  if (!match) match = controls[Math.max(0, Math.min(Number(index) || 0, controls.length - 1))];
+
+  match.el.click();
+  await sleep(400);
+  return {
+    triggered: true,
+    turnIndex: targetIdx,
+    label: match.label,
+    filename: match.filename || null,
+    url: match.url || null,
+  };
 }
