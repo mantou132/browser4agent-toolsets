@@ -14,10 +14,23 @@ function getConversationId() {
   return match ? match[1] : null;
 }
 
+function hasTurnContent(container) {
+  if (getUserPrompt(container)) return true;
+  const modelResponse = container.querySelector('model-response');
+  if (!modelResponse) return false;
+  return Boolean(
+    cleanText(modelResponse.querySelector('message-content')) ||
+      modelResponse.querySelector(
+        '.response-footer, spark-thinking-steps, spark-waiting-for-user-banner, generated-file, img[src], video, audio',
+      ),
+  );
+}
+
 function getTurns() {
-  // Switching chats/starting a new chat leaves the previous conversation in the DOM with a leave animation.
+  // Switching chats/starting a new chat leaves the previous conversation in the DOM with a leave animation,
+  // and Gemini Task can also leave empty placeholder `.conversation-container` nodes without query/response content.
   return [...document.querySelectorAll('.conversation-container')].filter(
-    (el) => !(typeof el.className === 'string' && el.className.includes('leave-animation')),
+    (el) => !(typeof el.className === 'string' && el.className.includes('leave-animation')) && hasTurnContent(el),
   );
 }
 
@@ -451,19 +464,27 @@ export async function start_task({ prompt, model } = {}, { keepAlive } = {}) {
   );
   if (!setEditorPrompt(editor, prompt)) throw new Error('Failed to enter the prompt into Gemini.');
 
-  const sendButton = await waitFor(
-    () => [...document.querySelectorAll('button')].find((el) => el.getAttribute('aria-label') === 'Send message' && !el.disabled),
-    3000,
-    'Gemini send button did not appear.',
-  );
+  const findSendButton = () =>
+    [...document.querySelectorAll('button')].find(
+      (el) => el.getAttribute('aria-label') === 'Send message' && !el.disabled,
+    );
+  const sendButton = await waitFor(findSendButton, 3000, 'Gemini send button did not appear.');
   sendButton.click();
 
+  let retriedSend = false;
+  const startedAt = Date.now();
   const conversationId = await waitFor(
     () => {
       keepAlive?.();
       const id = getConversationId();
-      if (!id) return null;
-      return getTurns().some((container) => getUserPrompt(container)) ? id : null;
+      if (id && getTurns().some((container) => getUserPrompt(container))) return id;
+      if (!retriedSend && Date.now() - startedAt > 2000 && !id && !hasActiveStopButton()) {
+        retriedSend = true;
+        editor.focus();
+        editor.dispatchEvent(new Event('input', { bubbles: true }));
+        findSendButton()?.click();
+      }
+      return null;
     },
     25000,
     'Gemini did not start the task conversation.',
