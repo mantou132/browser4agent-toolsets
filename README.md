@@ -27,7 +27,7 @@ Every toolset and skill here is reviewed in a public pull request before it reac
 | [Bilibili Tools](toolsets/bilibili.js) | `get_upload_form`, `draft_upload` | member.bilibili.com | — |
 | [Zhihu Tools](toolsets/zhihu.js) | `search_zhihu`, `get_question`, `get_article`, `draft_answer`, `draft_comment` | zhihu.com, zhuanlan.zhihu.com | — |
 | [QQ Mail Tools](toolsets/qqmail.js) | `list_emails`, `search_emails`, `get_email`, `draft_email` | wx.mail.qq.com | — |
-| [Hunyuan 3D Tools](toolsets/hunyuan3d.js) | `get_studio_state`, `open_workspace`, `configure_generation`, `open_multiview_uploader`, `draft_text_prompt`, `get_generated_models` | 3d.hunyuan.tencent.com | — |
+| [Hunyuan 3D Tools](toolsets/hunyuan3d.js) | `get_studio_state`, `open_workspace`, `configure_generation`, `open_multiview_uploader`, `draft_text_prompt`, `get_generated_models` | 3d.hunyuan.tencent.com | [hunyuan-3d](skills/hunyuan-3d/SKILL.md) |
 
 ## Use
 
