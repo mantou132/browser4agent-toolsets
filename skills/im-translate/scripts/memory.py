@@ -20,8 +20,6 @@ def validate(data):
             valid = value in ("user", "history")
         elif key == "last_id":
             valid = isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,19}", value)
-        elif key == "confirm":
-            valid = value in ("always", "risky")
         elif key in ("address", "relationship"):
             valid = isinstance(value, str) and len(value) <= 64
         elif key == "glossary":
@@ -36,9 +34,21 @@ def validate(data):
             raise ValueError("invalid preference field or value")
 
 
+def chat_path(chat, root):
+    # Leave existing Telegram paths intact. Other platforms include account
+    # and workspace/server so identical display names never share state.
+    number = r"[1-9][0-9]{0,19}"
+    if re.fullmatch(fr"{number}:{number}", chat):
+        return root / "telegram", chat
+    if re.fullmatch(r"slack:T[A-Z0-9]{1,31}:[UW][A-Z0-9]{1,31}:[CDG][A-Z0-9]{1,31}", chat):
+        return root / "slack", chat.removeprefix("slack:")
+    if re.fullmatch(fr"discord:{number}:(?:@me|{number}):{number}", chat):
+        return root / "discord", chat.removeprefix("discord:")
+    raise ValueError("expected an exact chat ID from list_chats")
+
+
 def memory(action, chat, root):
-    if not re.fullmatch(r"[1-9][0-9]{0,19}:[1-9][0-9]{0,19}", chat):
-        raise ValueError("expected account:peer from list_chats")
+    root, chat = chat_path(chat, root)
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = root / (chat.replace(':', '-') + '.json')
     with (root / '.lock').open('a') as lock:
@@ -47,6 +57,7 @@ def memory(action, chat, root):
             path.unlink(missing_ok=True)
             return {}
         old = json.loads(path.read_text(encoding='utf8')) if path.exists() else {}
+        old.pop("confirm", None)  # Obsolete per-message confirmation policy.
         validate(old)
         if action == 'read':
             return old
@@ -73,9 +84,9 @@ def memory(action, chat, root):
 
 if __name__ == '__main__':
     if len(sys.argv) != 3 or sys.argv[1] not in ('read', 'update', 'forget'):
-        sys.exit("usage: memory.py read|update|forget ACCOUNT:PEER")
+        sys.exit("usage: memory.py read|update|forget CHAT_ID")
     try:
-        root = Path.home() / '.local' / 'state' / 'im-translate' / 'telegram'
+        root = Path.home() / '.local' / 'state' / 'im-translate'
         print(json.dumps(memory(*sys.argv[1:], root), ensure_ascii=False))
     except (ValueError, OSError) as error:
         sys.exit(str(error))

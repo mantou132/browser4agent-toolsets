@@ -29,7 +29,8 @@ function deckSnapshot(sessionId, limit) {
   const messages = (timeline?.messages || []).filter(m => m.role === 'user' || m.role === 'agent');
   return {
     session_id: sessionId, ready: composer.ready, pending: composer.pending, steerable: composer.steerable,
-    model: composer.configLabel, status: timeline?.status || '', needsInput: !!timeline?.elicitations?.length,
+    model: composer.configLabel, status: timeline?.status || '',
+    needsInput: timeline?.elicitations?.some(item => item.response == null) ?? false,
     messages: messages.slice(-limit).map(m => ({ id: m.id, role: m.role, text: m.text, streaming: !!m.streaming })),
   };
 }
