@@ -1,6 +1,6 @@
 /**
  * @module Telegram Web Tools
- * @description List loaded direct chats, read or wait for messages, draft replies and send explicitly confirmed text in Telegram Web K
+ * @description List loaded direct chats, read or wait for messages, draft replies and relay user messages in Telegram Web K
  * @icon ✈️
  * @author Browser for AI Agent
  */
@@ -77,15 +77,16 @@ async function readWindow({ chat_id, since_id, limit = 10 }) {
 }
 
 /**
- * Read recent direct messages oldest first. A gap means the cursor was not found. With wait_seconds, return immediately on new data or a gap, otherwise wait until timeout.
+ * Read recent direct messages oldest first. A gap means the cursor was not found. Live waits with listener_id stop on chat switch and skip only their own confirmed sends.
  * @pattern https://web.telegram.org/k/*
- * @param {{ chat_id: string, since_id?: string, limit?: number, wait_seconds?: number }} options
+ * @param {{ chat_id: string, since_id?: string, limit?: number, wait_seconds?: number, listener_id?: string }} options
  * @param {string} options.chat_id - Account-scoped ID from list_chats
  * @param {string} [options.since_id] - Last processed message ID (exclusive). Omit for recent history.
  * @param {number} [options.limit=10] - Recent window size (1–50)
  * @param {number} [options.wait_seconds=0] - Maximum wait for new messages (0–900)
+ * @param {string} [options.listener_id] - Unique live session key shared with send_message in this tab. Requires the active chat.
  */
-export async function get_messages({ chat_id, since_id, limit = 10, wait_seconds = 0 } = {}, { keepAlive } = {}) {
+export async function get_messages({ chat_id, since_id, limit = 10, wait_seconds = 0, listener_id } = {}, { keepAlive } = {}) {
   if (!Number.isInteger(wait_seconds) || wait_seconds < 0 || wait_seconds > 900) {
     throw new Error('wait_seconds must be an integer from 0 to 900.');
   }
@@ -94,17 +95,45 @@ export async function get_messages({ chat_id, since_id, limit = 10, wait_seconds
   const peer = peerFor(chat_id);
   const scope = window.rootScope;
   const deadline = Date.now() + wait_seconds * 1000;
+  const receipts = new Set();
   let wake;
+  let stopped = false;
   const changed = event => {
-    if (Number((event?.message?.peerId ?? event?.peerId)) === peer) wake?.();
+    if (Number(event?.message?.peerId ?? event?.peerId) === peer) wake?.();
+  };
+  const checkPeer = () => {
+    if (listener_id && window.appImManager?.chat?.peerId !== peer) {
+      stopped = true;
+      wake?.();
+    }
+    return stopped;
+  };
+  const receipt = ({ detail }) => {
+    if (detail?.chat_id === chat_id && detail.listener_id === listener_id) {
+      receipts.add(detail.id);
+      wake?.();
+    }
   };
   const events = ['history_multiappend', 'message_sent'];
   try {
+    if (listener_id) {
+      window.addEventListener('b4a-telegram-receipt', receipt);
+      window.addEventListener('hashchange', checkPeer);
+      scope.addEventListener('peer_changed', checkPeer);
+    }
     for (const name of events) scope.addEventListener(name, changed);
     while (true) {
       // Arm before reading so an update during getHistory cannot be missed.
       const update = new Promise(resolve => { wake = resolve; });
+      if (checkPeer()) return { stopped: true, messages: [] };
       const result = await readWindow(options);
+      if (checkPeer()) return { stopped: true, messages: [] };
+      // Advance only through the contiguous window we actually inspected.
+      // Other devices and intervening incoming messages must still surface.
+      if (receipts.size && !result.gap) {
+        result.messages = result.messages.filter(m => !m.me || !receipts.delete(m.id));
+        if (!result.messages.length && result.latestId) options.since_id = result.latestId;
+      }
       const remaining = deadline - Date.now();
       if (result.gap || result.messages.length || remaining <= 0) return result;
       keepAlive?.();
@@ -113,6 +142,11 @@ export async function get_messages({ chat_id, since_id, limit = 10, wait_seconds
       clearTimeout(timer);
     }
   } finally {
+    if (listener_id) {
+      window.removeEventListener('b4a-telegram-receipt', receipt);
+      window.removeEventListener('hashchange', checkPeer);
+      scope.removeEventListener('peer_changed', checkPeer);
+    }
     for (const name of events) scope.removeEventListener(name, changed);
   }
 }
@@ -172,26 +206,34 @@ export async function draft_message({ chat_id, text } = {}) {
 }
 
 /**
- * Send exactly one explicitly authorized plain-text message in the already open direct chat. Requires a fresh history check and empty composer. Returns a Telegram receipt. Never retry an uncertain send automatically.
+ * Send exactly one user-directed plain-text message in the already open direct chat. Requires a fresh history check and empty composer. Returns a Telegram receipt. Never retry an uncertain send automatically.
  * @pattern https://web.telegram.org/k/*
- * @param {{ chat_id: string, text: string, expected_last_id: string, confirm: boolean }} options
+ * @param {{ chat_id: string, text: string, expected_last_id: string, confirm: boolean, listener_id?: string }} options
  * @param {string} options.chat_id - Active account and chat ID from list_chats
- * @param {string} options.text - Exact approved text
- * @param {string} options.expected_last_id - Latest ID seen before approval, or "empty" for no history
- * @param {boolean} options.confirm - True only with explicit authorization to send to this recipient
+ * @param {string} options.text - Exact outgoing text
+ * @param {string} options.expected_last_id - Last displayed ID or send receipt, or "empty" for no history
+ * @param {string} [options.listener_id] - Match the live get_messages key to keep its wait open after this send
+ * @param {boolean} options.confirm - Must be true to send the supplied text to this chat.
  */
-export async function send_message({ chat_id, text, expected_last_id, confirm } = {}) {
-  if (confirm !== true) throw new Error('Explicit send authorization required.');
+export async function send_message({ chat_id, text, expected_last_id, confirm, listener_id } = {}) {
+  if (confirm !== true) throw new Error('Intentional send required (confirm=true).');
   const peer = peerFor(chat_id);
   const scope = window.rootScope;
   const checkHistory = async () => {
     const { latestId } = await readWindow({ chat_id, limit: 1 });
-    if ((latestId ?? 'empty') !== expected_last_id) throw new Error('History changed. Sync and review before sending.');
+    if ((latestId ?? 'empty') !== expected_last_id) throw new Error('SYNC_REQUIRED: History changed. Nothing sent.');
   };
   await checkHistory();
   if (window.appImManager.chat?.peerId !== peer) throw new Error('Open the intended chat first.');
   await draft_message({ chat_id, text });
-  await checkHistory();
+  const editor = document.activeElement;
+  try {
+    await checkHistory();
+  } catch (error) {
+    if (error.message.startsWith('SYNC_REQUIRED') && editor?.matches('.chat.active .input-message-input') &&
+        editor.dataset.peerId === String(peer) && editor.innerText === text) clearInsertedDraft(editor);
+    throw error;
+  }
   const chat = document.querySelector('.chat.active');
   const input = chat?.querySelector('.input-message-input[contenteditable=true]');
   const button = chat?.querySelector('.btn-send.send');
@@ -208,7 +250,11 @@ export async function send_message({ chat_id, text, expected_last_id, confirm } 
     function onSent({ mid, message }) {
       if (message?.peerId !== peer || message.message !== text || !mid) return;
       cleanup();
-      resolve({ id: String(mid), timestamp: message.date });
+      const id = String(mid);
+      if (listener_id) {
+        window.dispatchEvent(new CustomEvent('b4a-telegram-receipt', { detail: { chat_id, listener_id, id } }));
+      }
+      resolve({ id, timestamp: message.date });
     }
     const timer = setTimeout(() => {
       cleanup();
@@ -222,4 +268,15 @@ export async function send_message({ chat_id, text, expected_last_id, confirm } 
       reject(error);
     }
   });
+}
+
+// Remove only the just-inserted text when history changed during composition.
+function clearInsertedDraft(editor) {
+  if (!editor.isConnected || document.activeElement !== editor || !editor.isContentEditable) return;
+  const range = document.createRange();
+  range.selectNodeContents(editor);
+  const selection = window.getSelection();
+  selection.removeAllRanges();
+  selection.addRange(range);
+  document.execCommand('delete', false);
 }
